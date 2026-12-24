@@ -17,6 +17,11 @@ import json
 from collections.abc import Iterator
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory lock, keep to one writer
+    fcntl = None
+
 from .canonical import canonical_dumps
 from .hashes import fnv1a_64_hex
 from .schema import (
@@ -30,6 +35,10 @@ from .schema import (
 )
 
 GENESIS = "0" * 16
+
+
+def _is_hash(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 16 and set(value) <= set("0123456789abcdef")
 
 
 class LedgerError(ValueError):
@@ -64,24 +73,36 @@ class Ledger:
         return rows
 
     def _tail_chain(self, rows: list[dict]) -> str:
-        return rows[-1]["chain_hash"] if rows else GENESIS
+        if not rows:
+            return GENESIS
+        tail = rows[-1].get("chain_hash") if isinstance(rows[-1], dict) else None
+        if not _is_hash(tail):
+            raise ChainBroken(len(rows) - 1, "last row has no usable chain_hash")
+        return tail
 
     # ------------------------------------------------------------------
     def append(self, envelope: dict) -> dict:
         """Append a validated envelope; returns the stored row."""
         validate_core(envelope)
-        rows = self._read_rows()
-        body = {k: v for k, v in envelope.items()}
+        if "row_hash" in envelope or "chain_hash" in envelope:
+            raise LedgerError("envelope already carries row_hash/chain_hash")
+        # Hash what will be read back (JSON turns tuples into lists, keys into str).
+        body = json.loads(canonical_dumps(envelope))
         row_hash = row_digest(body)
-        prev = self._tail_chain(rows)
-        chain_hash = fnv1a_64_hex(
-            bytes.fromhex(prev) + bytes.fromhex(row_hash)
-        )
-        stored = dict(body)
-        stored["row_hash"] = row_hash
-        stored["chain_hash"] = chain_hash
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(canonical_dumps(stored).decode("utf-8") + "\n")
+        with self.path.open("a+b") as fh:
+            if fcntl:  # one appender at a time; released on close
+                fcntl.flock(fh, fcntl.LOCK_EX)
+            prev = self._tail_chain(self._read_rows())
+            chain_hash = fnv1a_64_hex(bytes.fromhex(prev) + bytes.fromhex(row_hash))
+            stored = dict(body)
+            stored["row_hash"] = row_hash
+            stored["chain_hash"] = chain_hash
+            line = canonical_dumps(stored) + b"\n"
+            if fh.seek(0, 2):
+                fh.seek(-1, 2)
+                if fh.read(1) != b"\n":  # newline lost: do not glue two rows
+                    line = b"\n" + line
+            fh.write(line)
         return stored
 
     # convenience appenders ------------------------------------------------
@@ -107,6 +128,9 @@ class Ledger:
         rows = self._read_rows()
         prev = GENESIS
         for idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                errors.append(f"row {idx}: not a JSON object")
+                break
             try:
                 row_hash = row.pop("row_hash")
                 chain_hash = row.pop("chain_hash")
@@ -125,6 +149,8 @@ class Ledger:
                     f"row {idx}: chain_hash mismatch — stored {chain_hash}, "
                     f"expected {expected_chain} (row inserted/reordered?)"
                 )
+            if not _is_hash(chain_hash):
+                break  # nothing to chain the next row to; already reported
             prev = chain_hash
         return (not errors), errors
 

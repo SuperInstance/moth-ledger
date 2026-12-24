@@ -4,9 +4,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .hashes import assert_pins
 from .ledger import ChainBroken, Ledger
+from .schema import VALID_KINDS
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -17,8 +19,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _missing(path: str) -> bool:
+    """A reader must not pass a ledger that is not there."""
+    if Path(path).is_file():
+        return False
+    print(f"error: no ledger file at {path}", file=sys.stderr)
+    return True
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
     assert_pins()
+    if _missing(args.ledger):
+        return 2
     ledger = Ledger(args.ledger)
     ok, errors = ledger.verify_chain()
     if ok:
@@ -30,6 +42,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_show(args: argparse.Namespace) -> int:
+    if _missing(args.ledger):
+        return 2
     ledger = Ledger(args.ledger)
     summary = ledger.summary()
     print(json.dumps(summary, indent=2, sort_keys=True))
@@ -88,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_show = sub.add_parser("show", help="summary (+ optional kind dump)")
     p_show.add_argument("ledger")
-    p_show.add_argument("--kind", choices=["FINDING/v1", "VERDICT/v1", "REFUSAL/v1", "ROUND_CLOSE/v1"])
+    p_show.add_argument("--kind", choices=VALID_KINDS)
     p_show.set_defaults(func=cmd_show)
 
     p_bal = sub.add_parser("balance", help="trial-balance a round (audit or close)")
