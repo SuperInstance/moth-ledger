@@ -10,6 +10,10 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = []
+authors = [{ name = "Casey Digennaro" }]
+
+[project.urls]
+Repository = "https://github.com/SuperInstance/moth-ledger"
 
 [project.scripts]
 moth-ledger = "moth_ledger.cli:main"
